@@ -512,6 +512,8 @@ function pin_main () {
   cpuset_getaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, BigInt_Fd, 0x10, mask0)
   const m0 = mask0_ab.dv.getUint32(0, true)
   const m1 = mask0_ab.dv.getUint32(4, true)
+  // no mask means the syscall failed: pinning would silently land on the fallback core
+  check('PIN-AVAIL', m0 !== 0 || m1 !== 0, 'mask=0x' + m1.toString(16) + m0.toString(16).padStart(8, '0'))
   CORES = []
   if (m0 !== 0) {
     for (let b = 0; b < 32; b++) if ((m0 >>> b) & 1) CORES.push(b)
@@ -549,6 +551,14 @@ function pin_main () {
       rb.dv.setUint32(0, m0, true)
       rb.dv.setUint32(4, m1, true)
       cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, BigInt_Fd, 0x10, rb.ad)
+      // read it back: a restore that did not take leaves the worker on the wrong core
+      const back = buf(0x10)
+      cpuset_getaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, BigInt_Fd, 0x10, back.ad)
+      const g0 = back.dv.getUint32(0, true)
+      const g1 = back.dv.getUint32(4, true)
+      check('PIN-RESTORED', g0 === m0 && g1 === m1,
+        'want=0x' + m1.toString(16) + m0.toString(16).padStart(8, '0') +
+        ' got=0x' + g1.toString(16) + g0.toString(16).padStart(8, '0'))
     } catch (e) { /* best effort */ }
   }
 }
@@ -669,6 +679,13 @@ function mk_arming_buffers () {
   bidAb = new ArrayBuffer(NBLOCK * 4)
   keepAlive.push(bidAb)
   bidDv = new DataView(bidAb)
+
+  // the kernel dereferences these pointers: a null/misaligned one arms a dead chain
+  const pairsOk = sp0 >= 0 && sp1 >= 0 && sp0 !== sp1 && bsp0 >= 0 && bsp1 >= 0 && bsp0 !== bsp1
+  const addrOk = ((Number(spAd.lo) | Number(bspAd.lo) | Number(idAd2.lo) |
+    Number(stAd2.lo) | Number(toAd.lo)) & 7) === 0
+  check('PAIR-STATUS', pairsOk && addrOk,
+    'sp=' + sp0 + '/' + sp1 + ' bsp=' + bsp0 + '/' + bsp1 + ' aligned=' + (addrOk ? 1 : 0))
 }
 
 function rqAd_new () {
@@ -853,9 +870,15 @@ function create_cancel_worker () {
   spawn_cpid = malloc(8)
 
   const wl = cancel_worker_rop(readyAd, new BigInt(pipe_0), doneAd, bufAddr(sigAb))
-  spawn_thread(wl.rop, wl.loop_size)
-  trace('PR-WORKER-SPAWNED', 'core=' + WORKER_CORE + ' pipe=' + pipe_0 + '/' + pipe_1)
-  if (!wait_for(readyAd, new BigInt(1), 4000)) {
+  const wtid = spawn_thread(wl.rop, wl.loop_size)
+  trace('PR-WORKER-SPAWNED', 'core=' + WORKER_CORE + ' pipe=' + pipe_0 + '/' + pipe_1 + ' tid=' + Number(wtid.lo))
+  check('WORKERS-PINNED', !wtid.eq(BigInt_Zero), 'tid=' + Number(wtid.lo) + ' core=' + WORKER_CORE)
+  const parked = wait_for(readyAd, new BigInt(1), 4000)
+  // parked means: ready flag set AND the worker has not written done (it is blocked in read)
+  const doneNow = read64(doneAd)
+  check('PR-PARK', parked && doneNow.eq(BigInt_Zero),
+    'ready=' + (parked ? 1 : 0) + ' done=' + Number(doneNow.lo) + ' pipe=' + pipe_0 + ' tid=' + Number(wtid.lo))
+  if (!parked) {
     throw new Error('cancel worker did not signal ready')
   }
   mark('PR-WORKER-READY', 'parked-on-pipe=' + pipe_0)
@@ -907,6 +930,8 @@ function armOnce (): string {
   const tw0 = Date.now()
   aio_multi_wait(idAd2, 2, stAd2, 0, toAd as unknown as number)
   const waitMs = Date.now() - tw0
+  // a wait that never returns means the AIO pool is already wedged: everything after is noise
+  check('PR-TOWAIT', waitMs <= TOWAIT + 250, 'wait=' + waitMs + 'ms towait=' + TOWAIT + 'ms')
   // P4: spray rthdr onto pool sockets (reclaim node0 with our fake)
   let n = 0
   for (const fd of POOL) {
